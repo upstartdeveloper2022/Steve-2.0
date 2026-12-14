@@ -1,5 +1,25 @@
-# Object file
-*.o
+# Secrets - never commit these (they hold your Groq API keys)
+.env
+.env.*
+*.key
 
-# Ada Library Information
-*.ali
+# Debug audio recorded when STEVE_VOICE_DEBUG=1 (contains a real voice)
+voice_debug_*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# PyCharm / editors
+.idea/
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
