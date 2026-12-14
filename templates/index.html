@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Patient Services Chatbot</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f0f4f8;
+        }
+        h1 {
+            text-align: center;
+            color: #2c5282;
+        }
+        h2 {
+            text-align: center;
+            color: #2c5282;
+        }
+        #chat-box {
+            height: 650px;
+            overflow-y: auto;
+            border: 1px solid #ccc;
+            border-radius: 10px;
+            padding: 20px;
+            background-color: white;
+            margin-bottom: 20px;
+        }
+        .user-message {
+            text-align: right;
+            margin: 10px 0;
+        }
+        .user-message span {
+            background-color: #2c5282;
+            color: white;
+            padding: 10px 15px;
+            border-radius: 15px;
+            display: inline-block;
+            max-width: 70%;
+        }
+        .bot-message {
+            text-align: left;
+            margin: 10px 0;
+        }
+        .bot-message span {
+            background-color: #e2e8f0;
+            color: #2d3748;
+            padding: 10px 15px;
+            border-radius: 15px;
+            display: inline-block;
+            max-width: 70%;
+        }
+        #input-area {
+            display: flex;
+            gap: 10px;
+        }
+        #voice-controls {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin: 0 0 12px;
+            flex-wrap: wrap;
+        }
+        #voice-toggle {
+            padding: 8px 14px;
+            font-size: 14px;
+        }
+        #voice-status {
+            color: #4a5568;
+            font-size: 14px;
+        }
+        #user-input {
+            flex: 1;
+            padding: 12px;
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            font-size: 16px;
+        }
+        button {
+            padding: 12px 25px;
+            background-color: #2c5282;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+        button:hover {
+            background-color: #2a4365;
+        }
+    </style>
+</head>
+<body>
+    <h1> 🏥Steve</h1>
+    <h2> AI-Powered Primary Care Operations Assistant</h2>
+    <div id="chat-box">
+        <div class="bot-message">
+            <span>Hello! Thank you for calling the Sykes Creek Primary Care office. This is Steve. For whom do I have the pleasure of speaking with today? Please provide your first and last name.</span>
+        </div>
+    </div>
+    <div id="voice-controls">
+        <button id="voice-toggle" type="button" aria-pressed="false">Start voice conversation</button>
+        <span id="voice-status" aria-live="polite">Starting voice conversation…</span>
+    </div>
+    <details>
+        <summary>Use text instead</summary>
+        <div id="input-area">
+            <input type="text" id="user-input" placeholder="Type your message here..." />
+            <button id="send-button" type="button">Send</button>
+        </div>
+    </details>
+
+    <script>
+        const voiceButton = document.getElementById("voice-toggle");
+        const voiceStatus = document.getElementById("voice-status");
+        const chatBox = document.getElementById("chat-box");
+        const greeting = chatBox.querySelector(".bot-message span").innerText;
+        let conversationActive = false;
+        let greetingSpoken = false;
+        let micStream = null;
+        let audioContext = null;
+        let analyser = null;
+        let voiceGeneration = 0;
+        let activeAudioStop = null;
+
+        function unlockAudio() {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) {
+                return Promise.reject(new Error("Web Audio is not supported"));
+            }
+            if (!audioContext) audioContext = new AudioContextClass();
+            return audioContext.resume();
+        }
+
+        function playClip(encodedClip, generation) {
+            return new Promise((resolve, reject) => {
+                const binary = atob(encodedClip);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) {
+                    bytes[i] = binary.charCodeAt(i);
+                }
+                if (!audioContext || audioContext.state !== "running") {
+                    reject(new Error("Audio is not enabled"));
+                    return;
+                }
+                let finished = false;
+                let source = null;
+                const finish = (error) => {
+                    if (finished) return;
+                    finished = true;
+                    activeAudioStop = null;
+                    if (error) reject(error);
+                    else resolve();
+                };
+                if (generation !== voiceGeneration) {
+                    finish(new Error("Voice playback stopped"));
+                    return;
+                }
+                audioContext.decodeAudioData(bytes.buffer.slice(0)).then((buffer) => {
+                    if (generation !== voiceGeneration) {
+                        finish(new Error("Voice playback stopped"));
+                        return;
+                    }
+                    source = audioContext.createBufferSource();
+                    source.buffer = buffer;
+                    source.connect(audioContext.destination);
+                    source.addEventListener("ended", () => finish(), {once: true});
+                    activeAudioStop = () => {
+                        try {
+                            source.stop();
+                        } catch (error) {
+                            // The source may have ended just before it was stopped.
+                        }
+                        finish(new Error("Voice playback stopped"));
+                    };
+                    source.start();
+                }).catch(() => finish(new Error("Audio could not be decoded")));
+            });
+        }
+
+        function speakWithDeviceVoice(text, generation) {
+            return new Promise((resolve, reject) => {
+                if (!("speechSynthesis" in window)) {
+                    reject(new Error("Speech synthesis is not supported"));
+                    return;
+                }
+                const utterance = new SpeechSynthesisUtterance(text);
+                utterance.onend = resolve;
+                utterance.onerror = () => reject(new Error("Device speech failed"));
+                if (generation !== voiceGeneration) {
+                    resolve();
+                    return;
+                }
+                window.speechSynthesis.speak(utterance);
+            });
+        }
+
+        async function speakReply(text, generation) {
+            if (generation !== voiceGeneration) return false;
+            try {
+                const response = await fetch("/voice/speak", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({text})
+                });
+                if (!response.ok) throw new Error("Voice service unavailable");
+                const data = await response.json();
+                if (!Array.isArray(data.clips)) {
+                    throw new Error("Invalid voice response");
+                }
+                for (const clip of data.clips) {
+                    if (generation !== voiceGeneration) return false;
+                    await playClip(clip, generation);
+                }
+                return true;
+            } catch (error) {
+                if (generation !== voiceGeneration) return false;
+                try {
+                    await speakWithDeviceVoice(text, generation);
+                    return generation === voiceGeneration;
+                } catch (fallbackError) {
+                    return false;
+                }
+            }
+        }
+
+        function appendMessage(type, text) {
+            const row = document.createElement("div");
+            row.className = type === "user" ? "user-message" : "bot-message";
+            const bubble = document.createElement("span");
+            bubble.textContent = text;
+            row.appendChild(bubble);
+            chatBox.appendChild(row);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        async function sendMessage(message) {
+            appendMessage("user", message);
+            try {
+                const response = await fetch("/chat", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({message})
+                });
+                if (!response.ok) throw new Error("Chat request failed");
+                const data = await response.json();
+                if (!data.response) throw new Error("Chat response was empty");
+                appendMessage("bot", data.response);
+                return data.response;
+            } catch (error) {
+                const message = "I'm sorry, I couldn't process that. Please try again.";
+                appendMessage("bot", message);
+                return message;
+            }
+        }
+
+        function stopConversation() {
+            conversationActive = false;
+            voiceGeneration++;
+            if (activeAudioStop) activeAudioStop();
+            if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+            if (micStream) {
+                micStream.getTracks().forEach((track) => track.stop());
+                micStream = null;
+            }
+            if (audioContext && audioContext.state === "running") {
+                audioContext.suspend();
+            }
+            voiceButton.textContent = "Start voice conversation";
+            voiceButton.setAttribute("aria-pressed", "false");
+        }
+
+        function captureUtterance() {
+            return new Promise((resolve, reject) => {
+                const mimeType = [
+                    "audio/webm;codecs=opus",
+                    "audio/webm",
+                    "audio/ogg;codecs=opus"
+                ].find((type) => MediaRecorder.isTypeSupported(type));
+                let recorder;
+                try {
+                    recorder = mimeType
+                        ? new MediaRecorder(micStream, {mimeType})
+                        : new MediaRecorder(micStream);
+                } catch (error) {
+                    reject(error);
+                    return;
+                }
+                const chunks = [];
+                let speechStartedAt = 0;
+                let speechCandidateAt = 0;
+                let silenceStartedAt = 0;
+                let animationFrame = null;
+                let settled = false;
+                const finish = (error, blob) => {
+                    if (settled) return;
+                    settled = true;
+                    if (animationFrame !== null) cancelAnimationFrame(animationFrame);
+                    if (error) reject(error);
+                    else resolve(blob);
+                };
+                recorder.addEventListener("dataavailable", (event) => {
+                    if (event.data.size) chunks.push(event.data);
+                });
+                recorder.addEventListener("error", () => {
+                    finish(new Error("Microphone recording failed"));
+                }, {once: true});
+                recorder.addEventListener("stop", () => {
+                    finish(null, new Blob(chunks, {type: recorder.mimeType || "audio/webm"}));
+                }, {once: true});
+
+                const monitor = () => {
+                    if (!conversationActive) {
+                        if (recorder.state !== "inactive") recorder.stop();
+                        else finish(null, new Blob());
+                        return;
+                    }
+                    const samples = new Uint8Array(analyser.fftSize);
+                    analyser.getByteTimeDomainData(samples);
+                    let sum = 0;
+                    for (const sample of samples) {
+                        const value = (sample - 128) / 128;
+                        sum += value * value;
+                    }
+                    const volume = Math.sqrt(sum / samples.length);
+                    const now = performance.now();
+                    if (speechStartedAt && now - speechStartedAt >= 20000) {
+                        recorder.stop();
+                        return;
+                    }
+                    if (volume > 0.025) {
+                        silenceStartedAt = 0;
+                        if (!speechCandidateAt) speechCandidateAt = now;
+                        if (!speechStartedAt && now - speechCandidateAt >= 180) {
+                            speechStartedAt = now;
+                            recorder.start(250);
+                        }
+                    } else {
+                        speechCandidateAt = 0;
+                        if (speechStartedAt) {
+                            if (!silenceStartedAt) silenceStartedAt = now;
+                            if (now - silenceStartedAt >= 1100) {
+                                recorder.stop();
+                                return;
+                            }
+                        }
+                    }
+                    animationFrame = requestAnimationFrame(monitor);
+                };
+                animationFrame = requestAnimationFrame(monitor);
+            });
+        }
+
+        async function transcribeUtterance(blob) {
+            if (!blob || blob.size < 1000) return "";
+            const form = new FormData();
+            const extension = blob.type.includes("ogg") ? "ogg" : "webm";
+            form.append("audio", blob, `speech.${extension}`);
+            const response = await fetch("/voice/transcribe", {
+                method: "POST",
+                body: form
+            });
+            if (!response.ok) throw new Error("Transcription service unavailable");
+            const data = await response.json();
+            return (data.text || "").trim();
+        }
+
+        async function runConversation() {
+            while (conversationActive) {
+                voiceStatus.textContent = "Listening… speak normally, then pause.";
+                let recording;
+                try {
+                    recording = await captureUtterance();
+                } catch (error) {
+                    if (conversationActive) {
+                        voiceStatus.textContent = "Microphone recording failed. Check your microphone and restart.";
+                        stopConversation();
+                    }
+                    return;
+                }
+                if (!conversationActive) return;
+                if (!recording || recording.size < 1000) continue;
+
+                voiceStatus.textContent = "Transcribing…";
+                let message;
+                try {
+                    message = await transcribeUtterance(recording);
+                } catch (error) {
+                    voiceStatus.textContent =
+                        "Speech recognition is unavailable. Check your connection, then restart the conversation.";
+                    stopConversation();
+                    return;
+                }
+                if (!conversationActive) return;
+                if (!message) continue;
+
+                const response = await sendMessage(message);
+                if (!conversationActive || !response) continue;
+                voiceStatus.textContent = "Steve is speaking…";
+                const spoke = await speakReply(response, voiceGeneration);
+                if (!spoke && conversationActive) {
+                    voiceStatus.textContent =
+                        "Audio was blocked. Click Start voice conversation once; then Steve will speak and listen automatically.";
+                    stopConversation();
+                    return;
+                }
+            }
+        }
+
+        async function startConversation(fromUserGesture) {
+            if (conversationActive) {
+                stopConversation();
+                voiceStatus.textContent = "Voice conversation stopped.";
+                return;
+            }
+            voiceStatus.textContent = "Connecting to your microphone…";
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia ||
+                !window.MediaRecorder) {
+                voiceStatus.textContent =
+                    "Live voice requires a supported browser and a secure page (HTTPS or localhost).";
+                return;
+            }
+            const unlockPromise = fromUserGesture
+                ? unlockAudio().catch(() => {})
+                : Promise.resolve();
+            try {
+                micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {echoCancellation: true, noiseSuppression: true}
+                });
+            } catch (error) {
+                voiceStatus.textContent =
+                    "Microphone access is needed. Allow it in your browser, then click Start voice conversation.";
+                return;
+            }
+            await unlockPromise;
+            if (fromUserGesture && audioContext && audioContext.state !== "running") {
+                voiceStatus.textContent =
+                    "Your browser could not enable audio. Check the site sound settings and try again.";
+                micStream.getTracks().forEach((track) => track.stop());
+                micStream = null;
+                return;
+            }
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) {
+                voiceStatus.textContent = "This browser does not support live voice conversations.";
+                micStream.getTracks().forEach((track) => track.stop());
+                micStream = null;
+                return;
+            }
+            if (!audioContext) audioContext = new AudioContextClass();
+            if (audioContext.state === "suspended") {
+                if (fromUserGesture) {
+                    try {
+                        await audioContext.resume();
+                    } catch (error) {
+                        // The greeting attempt below reports when a user gesture is required.
+                    }
+                } else {
+                    audioContext.resume().catch(() => {});
+                }
+            }
+            const microphone = audioContext.createMediaStreamSource(micStream);
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 2048;
+            microphone.connect(analyser);
+            conversationActive = true;
+            voiceGeneration++;
+            voiceButton.textContent = "Stop voice conversation";
+            voiceButton.setAttribute("aria-pressed", "true");
+
+            if (!greetingSpoken) {
+                voiceStatus.textContent = "Steve is speaking…";
+                greetingSpoken = await speakReply(greeting, voiceGeneration);
+                if (!greetingSpoken) {
+                    stopConversation();
+                    voiceStatus.textContent =
+                        "Your browser blocked automatic audio. Click Start voice conversation once to begin; after that it will listen and reply automatically.";
+                    return;
+                }
+            }
+            if (audioContext.state !== "running") {
+                stopConversation();
+                voiceStatus.textContent =
+                    "Your browser requires one click to enable live audio. Click Start voice conversation; after that, Steve will speak and listen automatically.";
+                return;
+            }
+            runConversation();
+        }
+
+        voiceButton.addEventListener("click", function() {
+            startConversation(true);
+        });
+
+        document.getElementById("send-button").addEventListener("click", async function() {
+            const input = document.getElementById("user-input");
+            const message = input.value.trim();
+            if (!message) return;
+            input.value = "";
+            const response = await sendMessage(message);
+            if (response) await speakReply(response, voiceGeneration);
+        });
+
+        document.getElementById("user-input").addEventListener("keypress", function(event) {
+            if (event.key === "Enter") document.getElementById("send-button").click();
+        });
+
+        window.addEventListener("load", () => startConversation(false), {once: true});
+    </script>
+</body>
+</html>
