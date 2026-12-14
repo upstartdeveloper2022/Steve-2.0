@@ -1,0 +1,104 @@
+upstartdeveloper2022
+AI-Patient-Services-Rep-chat-bot
+Repository navigation
+Code
+Issues
+Pull requests
+1
+ (1)
+Agents
+Actions
+Projects
+Security and quality
+AI-Patient-Services-Rep-chat-bot
+/
+ARCHITECTURE_BLUEPRINT
+in
+main
+
+Edit
+
+Preview
+Indent mode
+
+Spaces
+Indent size
+
+2
+Line wrap mode
+
+No wrap
+Editing ARCHITECTURE_BLUEPRINT file contents
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+# Centralized Intent Router Architecture Blueprint
+
+## Problem Statement
+
+The current 7,200+ line monolith exhibits **workflow interference architecture**:
+- Multiple systems detect intent independently (spouse consent, rescheduling, cancellation, PHF, new patient, etc.)
+- No message ownership enforcement
+- Competing trigger conditions cause cross-workflow contamination
+- Each new feature multiplies collision surface exponentially
+
+**Examples from current bugs:**
+1. Spouse consent workflow intercepts "My husband and I would like to reschedule" before reschedule workflow can own it
+2. Cancellation logic in one place, reschedule logic elsewhere—both run their checks against every message
+3. PHF workflow collides with pre-chart collection—had to add guards after-the-fact
+
+## Proposed Architecture: Centralized Intent Classification + Workflow Routing
+
+### Core Principles
+
+1. **Single Classification Pass**: Analyze the message ONCE and classify intent
+2. **Explicit Ownership**: Exactly ONE workflow owns a message at a time
+3. **Priority-Based Routing**: Clear precedence rules when multiple intents detected
+4. **Workflow Isolation**: Once claimed, a workflow can rely on no other workflow interfering
+5. **Backward Compatibility**: Can be introduced incrementally without full rewrite
+
+---
+
+## Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     Incoming User Message                    │
+└────────────────────────────┬────────────────────────────────┘
+                             │
+                             ▼
+┌─────────────────────────────────────────────────────────────┐
+Use Control + Shift + m to toggle the tab key moving focus. Alternatively, use esc then tab to move to the next interactive element on the page.
