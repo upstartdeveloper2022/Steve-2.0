@@ -1,0 +1,26 @@
+import importlib, appbeforegroqfix
+importlib.reload(appbeforegroqfix)
+msg = "I'm calling for my husband, William Vance. I need to get his recent lab results"
+print('INPUT:', msg)
+resp = appbeforegroqfix.determine_pre_chart_response(msg, msg.lower())
+print('response:', resp)
+print('third_party_detected:', getattr(appbeforegroqfix, 'third_party_detected', None))
+print('caller_first_name:', getattr(appbeforegroqfix, 'caller_first_name', None))
+print('caller_last_name:', getattr(appbeforegroqfix, 'caller_last_name', None))
+print('patient_first_name:', getattr(appbeforegroqfix, 'patient_first_name', None))
+print('patient_last_name:', getattr(appbeforegroqfix, 'patient_last_name', None))
+print('dob_collected:', getattr(appbeforegroqfix, 'dob_collected', None))
+print('caller_is_patient:', getattr(appbeforegroqfix, 'caller_is_patient', None))
+# Simulate caller giving their name
+resp2 = appbeforegroqfix.determine_pre_chart_response('This is Jane Vance', 'this is jane vance')
+print('\nCALLER REPLY: This is Jane Vance')
+print('response2:', resp2)
+print('caller_first_name:', appbeforegroqfix.caller_first_name)
+print('caller_last_name:', appbeforegroqfix.caller_last_name)
+# Simulate providing DOB
+resp3 = appbeforegroqfix.determine_pre_chart_response('5/7/1950', '5/7/1950')
+print('\nDOB REPLY: 5/7/1950')
+print('response3:', resp3)
+print('dob_collected:', appbeforegroqfix.dob_collected)
+print('third_party_detected:', appbeforegroqfix.third_party_detected)
+print('current_hipaa_status:', getattr(appbeforegroqfix, 'current_hipaa_status', None))
