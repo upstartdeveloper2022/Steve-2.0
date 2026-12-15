@@ -21,7 +21,7 @@
             color: #2c5282;
         }
         #chat-box {
-            height: 650px;
+            height: 430px;
             overflow-y: auto;
             border: 1px solid #ccc;
             border-radius: 10px;
@@ -52,6 +52,34 @@
             border-radius: 15px;
             display: inline-block;
             max-width: 70%;
+        }
+        #steve-face-wrap {
+            width: 230px;
+            height: 230px;
+            margin: 0 auto 10px;
+            border-radius: 50%;
+            overflow: hidden;
+            border: 4px solid #cbd5e0;
+            background: #e2e8f0;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
+        #steve-face-wrap[data-state="listening"] { border-color: #38a169; }
+        #steve-face-wrap[data-state="thinking"]  { border-color: #d69e2e; }
+        #steve-face-wrap[data-state="speaking"]  { border-color: #2c5282; box-shadow: 0 0 0 5px rgba(44, 82, 130, 0.18); }
+        #steve-face-wrap img, #steve-face-wrap canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            transform: scale(1.32);
+            transform-origin: 50% 36%;
+        }
+        #steve-face-wrap [hidden] { display: none; }
+        #steve-face-caption {
+            text-align: center;
+            color: #4a5568;
+            font-size: 14px;
+            min-height: 20px;
+            margin-bottom: 10px;
         }
         #input-area {
             display: flex;
@@ -96,6 +124,12 @@
 <body>
     <h1> 🏥Steve</h1>
     <h2> AI-Powered Primary Care Operations Assistant</h2>
+    <div id="steve-face-wrap" data-state="idle">
+        <img id="steve-face-img" src="/static/steve/steve_face.jpg"
+             alt="Steve, the assistant (an AI-generated portrait of a fictional person)">
+        <canvas id="steve-face" width="720" height="720" hidden></canvas>
+    </div>
+    <div id="steve-face-caption" aria-hidden="true"></div>
     <div id="chat-box">
         <div class="bot-message">
             <span>Hello! Thank you for calling the Sykes Creek Primary Care office. This is Steve. For whom do I have the pleasure of speaking with today? Please provide your first and last name.</span>
@@ -104,6 +138,9 @@
     <div id="voice-controls">
         <button id="voice-toggle" type="button" aria-pressed="false">Start voice conversation</button>
         <span id="voice-status" aria-live="polite">Starting voice conversation…</span>
+        <label style="font-size:14px;color:#4a5568;">Mic
+            <meter id="mic-level" min="0" max="0.15" value="0" style="width:90px;vertical-align:middle;"></meter>
+        </label>
     </div>
     <details>
         <summary>Use text instead</summary>
@@ -113,6 +150,7 @@
         </div>
     </details>
 
+    <script src="/static/steve/avatar.js"></script>
     <script>
         const voiceButton = document.getElementById("voice-toggle");
         const voiceStatus = document.getElementById("voice-status");
@@ -122,9 +160,44 @@
         let greetingSpoken = false;
         let micStream = null;
         let audioContext = null;
-        let analyser = null;
         let voiceGeneration = 0;
         let activeAudioStop = null;
+        let backupVoiceNote = "";
+        let faceBus = null;
+        let faceAnalyser = null;
+
+        function faceState(state) {
+            if (window.SteveFace) window.SteveFace.setState(state);
+        }
+
+        // Steve's voice passes through this bus so his mouth can follow how loud it is.
+        function getFaceBus() {
+            if (!faceBus) {
+                faceBus = audioContext.createGain();
+                faceAnalyser = audioContext.createAnalyser();
+                faceAnalyser.fftSize = 1024;
+                faceBus.connect(faceAnalyser);
+                faceAnalyser.connect(audioContext.destination);
+            }
+            return faceBus;
+        }
+
+        (function followVoiceWithMouth() {
+            const samples = new Float32Array(1024);
+            function tick() {
+                let level = 0;
+                if (faceAnalyser && window.SteveFace) {
+                    faceAnalyser.getFloatTimeDomainData(samples);
+                    let sum = 0;
+                    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+                    const rms = Math.sqrt(sum / samples.length);
+                    level = Math.max(0, Math.min(1, (rms - 0.012) * 9));
+                    window.SteveFace.setLevel(level);
+                }
+                requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+        })();
 
         function unlockAudio() {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -135,67 +208,76 @@
             return audioContext.resume();
         }
 
-        function playClip(encodedClip, generation) {
-            return new Promise((resolve, reject) => {
-                const binary = atob(encodedClip);
-                const bytes = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i++) {
-                    bytes[i] = binary.charCodeAt(i);
-                }
-                if (!audioContext || audioContext.state !== "running") {
-                    reject(new Error("Audio is not enabled"));
-                    return;
-                }
-                let finished = false;
-                let source = null;
-                const finish = (error) => {
-                    if (finished) return;
-                    finished = true;
-                    activeAudioStop = null;
-                    if (error) reject(error);
-                    else resolve();
-                };
-                if (generation !== voiceGeneration) {
-                    finish(new Error("Voice playback stopped"));
-                    return;
-                }
-                audioContext.decodeAudioData(bytes.buffer.slice(0)).then((buffer) => {
-                    if (generation !== voiceGeneration) {
-                        finish(new Error("Voice playback stopped"));
-                        return;
-                    }
-                    source = audioContext.createBufferSource();
+        function decodeClip(encodedClip) {
+            const binary = atob(encodedClip);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            return audioContext.decodeAudioData(bytes.buffer.slice(0));
+        }
+
+        // Decodes every clip first, then schedules them back to back on the
+        // audio clock, so there is no gap or click between clips and no
+        // waiting on a clip to finish before the next one is prepared.
+        async function playClips(encodedClips, generation) {
+            if (!audioContext || audioContext.state !== "running") {
+                throw new Error("Audio is not enabled");
+            }
+            const buffers = await Promise.all(encodedClips.map(decodeClip));
+            if (generation !== voiceGeneration) throw new Error("Voice playback stopped");
+            await new Promise((resolve, reject) => {
+                const EDGE = 0.008;                  // 8 ms fades remove clicks at clip edges
+                const sources = [];
+                let when = audioContext.currentTime + LEAD_IN_SECONDS;
+                buffers.forEach((buffer, index) => {
+                    const source = audioContext.createBufferSource();
                     source.buffer = buffer;
-                    source.connect(audioContext.destination);
-                    source.addEventListener("ended", () => finish(), {once: true});
-                    activeAudioStop = () => {
-                        try {
-                            source.stop();
-                        } catch (error) {
-                            // The source may have ended just before it was stopped.
-                        }
-                        finish(new Error("Voice playback stopped"));
-                    };
-                    source.start();
-                }).catch(() => finish(new Error("Audio could not be decoded")));
+                    const fade = audioContext.createGain();
+                    const end = when + buffer.duration;
+                    fade.gain.setValueAtTime(0, when);
+                    fade.gain.linearRampToValueAtTime(1, when + EDGE);
+                    fade.gain.setValueAtTime(1, Math.max(when + EDGE, end - EDGE));
+                    fade.gain.linearRampToValueAtTime(0, end);
+                    source.connect(fade);
+                    fade.connect(getFaceBus());
+                    source.start(when);
+                    sources.push(source);
+                    if (index === buffers.length - 1) {
+                        source.addEventListener("ended", () => {
+                            activeAudioStop = null;
+                            resolve();
+                        }, {once: true});
+                    }
+                    when = end;
+                });
+                activeAudioStop = () => {
+                    sources.forEach((source) => {
+                        try { source.stop(); } catch (error) { /* already ended */ }
+                    });
+                    activeAudioStop = null;
+                    reject(new Error("Voice playback stopped"));
+                };
             });
         }
 
         function speakWithDeviceVoice(text, generation) {
-            return new Promise((resolve, reject) => {
+            // Browsers cut long device-voice speech short, so go a sentence at a time.
+            const sentences = text.match(/[^.!?]+[.!?]*\s*/g) || [text];
+            if (window.SteveFace) window.SteveFace.setFallbackSpeaking(true);
+            const stopMouth = () => { if (window.SteveFace) window.SteveFace.setFallbackSpeaking(false); };
+            return sentences.reduce((previous, sentence) => previous.then(() => new Promise((resolve, reject) => {
                 if (!("speechSynthesis" in window)) {
                     reject(new Error("Speech synthesis is not supported"));
                     return;
                 }
-                const utterance = new SpeechSynthesisUtterance(text);
-                utterance.onend = resolve;
-                utterance.onerror = () => reject(new Error("Device speech failed"));
-                if (generation !== voiceGeneration) {
+                if (generation !== voiceGeneration || !sentence.trim()) {
                     resolve();
                     return;
                 }
+                const utterance = new SpeechSynthesisUtterance(sentence);
+                utterance.onend = resolve;
+                utterance.onerror = () => reject(new Error("Device speech failed"));
                 window.speechSynthesis.speak(utterance);
-            });
+            })), Promise.resolve()).then(stopMouth, (error) => { stopMouth(); throw error; });
         }
 
         async function speakReply(text, generation) {
@@ -206,15 +288,20 @@
                     headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({text})
                 });
-                if (!response.ok) throw new Error("Voice service unavailable");
+                if (!response.ok) {
+                    let reason = "";
+                    try { reason = (await response.json()).error || ""; } catch (error) { /* no body */ }
+                    backupVoiceNote = reason === "voice_rate_limited"
+                        ? "Groq's voice limit was reached, so Steve is using your browser's backup voice for a moment."
+                        : "Steve's Groq voice is unavailable, so a backup voice is being used (see the Flask terminal).";
+                    throw new Error("Voice service unavailable");
+                }
                 const data = await response.json();
                 if (!Array.isArray(data.clips)) {
                     throw new Error("Invalid voice response");
                 }
-                for (const clip of data.clips) {
-                    if (generation !== voiceGeneration) return false;
-                    await playClip(clip, generation);
-                }
+                backupVoiceNote = "";
+                if (data.clips.length) await playClips(data.clips, generation);
                 return true;
             } catch (error) {
                 if (generation !== voiceGeneration) return false;
@@ -261,6 +348,10 @@
             conversationActive = false;
             voiceGeneration++;
             if (activeAudioStop) activeAudioStop();
+            if (cancelCapture) cancelCapture();
+            faceState("idle");
+            stopMicTap();
+            stopKeepAlive();
             if ("speechSynthesis" in window) window.speechSynthesis.cancel();
             if (micStream) {
                 micStream.getTracks().forEach((track) => track.stop());
@@ -273,91 +364,251 @@
             voiceButton.setAttribute("aria-pressed", "false");
         }
 
-        function captureUtterance() {
-            return new Promise((resolve, reject) => {
-                const mimeType = [
-                    "audio/webm;codecs=opus",
-                    "audio/webm",
-                    "audio/ogg;codecs=opus"
-                ].find((type) => MediaRecorder.isTypeSupported(type));
-                let recorder;
-                try {
-                    recorder = mimeType
-                        ? new MediaRecorder(micStream, {mimeType})
-                        : new MediaRecorder(micStream);
-                } catch (error) {
-                    reject(error);
-                    return;
-                }
-                const chunks = [];
-                let speechStartedAt = 0;
-                let speechCandidateAt = 0;
-                let silenceStartedAt = 0;
-                let animationFrame = null;
-                let settled = false;
-                const finish = (error, blob) => {
-                    if (settled) return;
-                    settled = true;
-                    if (animationFrame !== null) cancelAnimationFrame(animationFrame);
-                    if (error) reject(error);
-                    else resolve(blob);
-                };
-                recorder.addEventListener("dataavailable", (event) => {
-                    if (event.data.size) chunks.push(event.data);
-                });
-                recorder.addEventListener("error", () => {
-                    finish(new Error("Microphone recording failed"));
-                }, {once: true});
-                recorder.addEventListener("stop", () => {
-                    finish(null, new Blob(chunks, {type: recorder.mimeType || "audio/webm"}));
-                }, {once: true});
+        // ---- Microphone settings you can flip if something misbehaves ----------
+        // Echo cancellation can swallow quiet speech and distort sound that is
+        // playing, so it is off. Noise suppression stays on to keep the room hiss
+        // out of what Whisper hears; set MIC_NOISE_SUPPRESS to false if a very
+        // quiet voice is being cut off. If Steve's
+        // own voice ever gets picked up (speakers turned up loud), set
+        // MIC_ECHO_CANCEL to true, or use headphones.
+        const MIC_ECHO_CANCEL = false;
+        const MIC_NOISE_SUPPRESS = true;
+        const MIC_AUTO_GAIN = true;
+        // Keeps the speakers/headset awake so the first word of a reply is not
+        // clipped or crackly. Set to false if you ever hear a faint hum.
+        const KEEP_OUTPUT_AWAKE = true;
+        const LEAD_IN_SECONDS = 0.05;        // tiny head start so the first word is not clipped
 
-                const monitor = () => {
-                    if (!conversationActive) {
-                        if (recorder.state !== "inactive") recorder.stop();
-                        else finish(null, new Blob());
-                        return;
-                    }
-                    const samples = new Uint8Array(analyser.fftSize);
-                    analyser.getByteTimeDomainData(samples);
-                    let sum = 0;
-                    for (const sample of samples) {
-                        const value = (sample - 128) / 128;
-                        sum += value * value;
-                    }
-                    const volume = Math.sqrt(sum / samples.length);
-                    const now = performance.now();
-                    if (speechStartedAt && now - speechStartedAt >= 20000) {
-                        recorder.stop();
-                        return;
-                    }
-                    if (volume > 0.025) {
-                        silenceStartedAt = 0;
-                        if (!speechCandidateAt) speechCandidateAt = now;
-                        if (!speechStartedAt && now - speechCandidateAt >= 180) {
-                            speechStartedAt = now;
-                            recorder.start(250);
-                        }
-                    } else {
-                        speechCandidateAt = 0;
-                        if (speechStartedAt) {
-                            if (!silenceStartedAt) silenceStartedAt = now;
-                            if (now - silenceStartedAt >= 1100) {
-                                recorder.stop();
-                                return;
+        // ---- Capture tuning ----------------------------------------------------
+        // The microphone is read continuously as raw audio, so nothing the caller
+        // says can fall in a gap between recordings. The last 600 ms before speech
+        // is detected is always kept, so a soft first word is never lost.
+        const START_MIN_LEVEL = 0.010;       // quietest speech-start level ever used
+        const START_MAX_LEVEL = 0.060;       // a noisy room can never push the bar above this
+        const NOISE_MULTIPLIER = 4;          // speech must be this much louder than the room
+        const END_LEVEL_RATIO = 0.6;         // speech "continues" until it drops below 60% of start
+        const SPEECH_CONFIRM_MS = 150;       // loud this long (cumulative) = real speech
+        const PRE_ROLL_MS = 900;
+        const END_OF_SPEECH_MS = 1300;       // this much quiet after speech means "done"
+        const NUMBER_END_OF_SPEECH_MS = 3000; // when Steve asked for a number: people pause between digit groups
+        const TAIL_KEEP_MS = 400;
+        const MAX_UTTERANCE_MS = 20000;
+        const SETTLE_MS = 300;               // right after Steve speaks: audio is kept, but not used to detect speech (echo)
+        const UPLOAD_RATE = 16000;
+        let roomNoiseLevel = 0.002;          // learned from quiet moments, kept across turns
+
+        let micSource = null;
+        let tapNode = null;
+        let tapMute = null;
+        let workletLoaded = false;
+        let pcmSink = null;
+        let cancelCapture = null;
+        const ring = [];                     // last few mic chunks, kept while Steve talks
+        const LOOKBACK_MS = 150;             // answers that start as Steve finishes his last word
+        let keepAliveNode = null;
+        const micMeter = document.getElementById("mic-level");
+
+        function setMeter(value) {
+            if (micMeter) micMeter.value = value;
+        }
+
+        async function startMicTap() {
+            if (!audioContext.audioWorklet) {
+                throw new Error("AudioWorklet is not supported");
+            }
+            if (!workletLoaded) {
+                const code = `
+                    class SteveTap extends AudioWorkletProcessor {
+                        constructor() { super(); this.buf = new Float32Array(1024); this.n = 0; }
+                        process(inputs) {
+                            const ch = inputs[0] && inputs[0][0];
+                            if (ch) {
+                                for (let i = 0; i < ch.length; i++) {
+                                    this.buf[this.n++] = ch[i];
+                                    if (this.n === 1024) { this.port.postMessage(this.buf.slice(0)); this.n = 0; }
+                                }
                             }
+                            return true;
                         }
                     }
-                    animationFrame = requestAnimationFrame(monitor);
+                    registerProcessor("steve-tap", SteveTap);`;
+                const url = URL.createObjectURL(new Blob([code], {type: "application/javascript"}));
+                try {
+                    await audioContext.audioWorklet.addModule(url);
+                } finally {
+                    URL.revokeObjectURL(url);
+                }
+                workletLoaded = true;
+            }
+            micSource = audioContext.createMediaStreamSource(micStream);
+            tapNode = new AudioWorkletNode(audioContext, "steve-tap",
+                {numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1]});
+            tapNode.port.onmessage = (event) => {
+                if (pcmSink) {
+                    pcmSink(event.data);
+                } else {
+                    ring.push(event.data);               // keep only the most recent audio
+                    const keep = Math.ceil(LOOKBACK_MS / 1000 * audioContext.sampleRate / 1024);
+                    while (ring.length > keep) ring.shift();
+                }
+            };
+            tapMute = audioContext.createGain();
+            tapMute.gain.value = 0;                 // the tap is never played back
+            micSource.connect(tapNode);
+            tapNode.connect(tapMute);
+            tapMute.connect(audioContext.destination);
+        }
+
+        function stopMicTap() {
+            pcmSink = null;
+            for (const node of [micSource, tapNode, tapMute]) {
+                if (node) { try { node.disconnect(); } catch (error) { /* already gone */ } }
+            }
+            micSource = tapNode = tapMute = null;
+            ring.length = 0;
+            setMeter(0);
+        }
+
+        function startKeepAlive() {
+            if (!KEEP_OUTPUT_AWAKE || keepAliveNode || !audioContext) return;
+            const oscillator = audioContext.createOscillator();
+            const gain = audioContext.createGain();
+            oscillator.frequency.value = 40;
+            gain.gain.value = 0.0003;               // about -70 dB: inaudible, but not digital silence
+            oscillator.connect(gain);
+            gain.connect(audioContext.destination);
+            oscillator.start();
+            keepAliveNode = {oscillator, gain};
+        }
+
+        function stopKeepAlive() {
+            if (!keepAliveNode) return;
+            try { keepAliveNode.oscillator.stop(); } catch (error) { /* already stopped */ }
+            try { keepAliveNode.gain.disconnect(); } catch (error) { /* already gone */ }
+            keepAliveNode = null;
+        }
+
+        function concatChunks(chunks) {
+            let total = 0;
+            for (const chunk of chunks) total += chunk.length;
+            const out = new Float32Array(total);
+            let offset = 0;
+            for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+            return out;
+        }
+
+        // Float audio at the browser's rate -> 16-bit mono WAV at 16 kHz.
+        function encodeWav(samples, sourceRate) {
+            const ratio = sourceRate / UPLOAD_RATE;
+            const length = Math.floor(samples.length / ratio);
+            const out = new Float32Array(length);
+            let peak = 0;
+            for (let i = 0; i < length; i++) {
+                const from = Math.floor(i * ratio);
+                const to = Math.max(from + 1, Math.min(samples.length, Math.floor((i + 1) * ratio)));
+                let sum = 0;
+                for (let j = from; j < to; j++) sum += samples[j];
+                out[i] = sum / (to - from);
+                peak = Math.max(peak, Math.abs(out[i]));
+            }
+            // Lift a quiet microphone so Whisper hears it clearly.
+            const gain = (peak > 0.005 && peak < 0.5) ? Math.min(4, 0.7 / peak) : 1;
+            const buffer = new ArrayBuffer(44 + length * 2);
+            const view = new DataView(buffer);
+            const writeText = (offset, text) => {
+                for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+            };
+            writeText(0, "RIFF"); view.setUint32(4, 36 + length * 2, true);
+            writeText(8, "WAVE"); writeText(12, "fmt ");
+            view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+            view.setUint32(24, UPLOAD_RATE, true); view.setUint32(28, UPLOAD_RATE * 2, true);
+            view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+            writeText(36, "data"); view.setUint32(40, length * 2, true);
+            for (let i = 0; i < length; i++) {
+                const value = Math.max(-1, Math.min(1, out[i] * gain));
+                view.setInt16(44 + i * 2, value < 0 ? value * 0x8000 : value * 0x7fff, true);
+            }
+            return new Blob([buffer], {type: "audio/wav"});
+        }
+
+        function captureUtterance(endOfSpeechMs) {
+            return new Promise((resolve) => {
+                const rate = audioContext.sampleRate;
+                const preRoll = [];
+                let preRollSamples = 0;
+                let speech = [];
+                let inSpeech = false;
+                let confirmMs = 0;
+                let quietMs = 0;
+                let speechMs = 0;
+                let done = false;
+                let heardMs = 0;
+                // Start with the last instant of Steve's turn, so a quick "No"
+                // that overlaps his final word is not lost.
+                for (const chunk of ring) { preRoll.push(chunk); preRollSamples += chunk.length; }
+                ring.length = 0;
+
+                const finish = (blob) => {
+                    if (done) return;
+                    done = true;
+                    pcmSink = null;
+                    cancelCapture = null;
+                    setMeter(0);
+                    resolve(blob);
                 };
-                animationFrame = requestAnimationFrame(monitor);
+                cancelCapture = () => finish(null);
+
+                pcmSink = (chunk) => {
+                    if (done) return;
+                    const chunkMs = chunk.length / rate * 1000;
+                    heardMs += chunkMs;
+                    let sum = 0;
+                    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+                    const level = Math.sqrt(sum / chunk.length);
+                    setMeter(level);
+                    const startLevel = Math.max(START_MIN_LEVEL,
+                        Math.min(START_MAX_LEVEL, roomNoiseLevel * NOISE_MULTIPLIER));
+                    const endLevel = startLevel * END_LEVEL_RATIO;
+
+                    if (!inSpeech) {
+                        preRoll.push(chunk);
+                        preRollSamples += chunk.length;
+                        while (preRoll.length > 1 &&
+                               preRollSamples - preRoll[0].length > PRE_ROLL_MS / 1000 * rate) {
+                            preRollSamples -= preRoll.shift().length;
+                        }
+                        if (heardMs < SETTLE_MS) return;     // buffered, not judged
+                        if (level > startLevel) {
+                            confirmMs += chunkMs;            // a brief dip does not reset it
+                        } else {
+                            confirmMs = Math.max(0, confirmMs - chunkMs / 2);
+                            roomNoiseLevel = roomNoiseLevel * 0.98 + level * 0.02;
+                        }
+                        if (confirmMs >= SPEECH_CONFIRM_MS) {
+                            inSpeech = true;
+                            speech = preRoll.slice();
+                            speechMs = 0;
+                            quietMs = 0;
+                        }
+                        return;
+                    }
+                    speech.push(chunk);
+                    speechMs += chunkMs;
+                    quietMs = level > endLevel ? 0 : quietMs + chunkMs;
+                    if (quietMs >= endOfSpeechMs || speechMs >= MAX_UTTERANCE_MS) {
+                        let samples = concatChunks(speech);
+                        const extraQuiet = Math.max(0, quietMs - TAIL_KEEP_MS) / 1000 * rate;
+                        samples = samples.subarray(0, Math.max(0, samples.length - Math.floor(extraQuiet)));
+                        finish(encodeWav(samples, rate));
+                    }
+                };
             });
         }
 
         async function transcribeUtterance(blob) {
             if (!blob || blob.size < 1000) return "";
             const form = new FormData();
-            const extension = blob.type.includes("ogg") ? "ogg" : "webm";
+            const extension = blob.type.includes("wav") ? "wav" : (blob.type.includes("ogg") ? "ogg" : "webm");
             form.append("audio", blob, `speech.${extension}`);
             const response = await fetch("/voice/transcribe", {
                 method: "POST",
@@ -369,11 +620,21 @@
         }
 
         async function runConversation() {
+            let listenHint = "";
+            let expectingNumber = false;     // Steve just asked for a phone number or date
+            let expectingPhone = false;
+            let phoneTries = 0;
             while (conversationActive) {
-                voiceStatus.textContent = "Listening… speak normally, then pause.";
+                voiceStatus.textContent = (listenHint || (expectingNumber
+                    ? "Listening… take your time with the number, then pause."
+                    : "Listening… speak normally, then pause.")) +
+                    (backupVoiceNote ? " " + backupVoiceNote : "");
+                listenHint = "";
+                faceState("listening");
                 let recording;
                 try {
-                    recording = await captureUtterance();
+                    recording = await captureUtterance(
+                        expectingNumber ? NUMBER_END_OF_SPEECH_MS : END_OF_SPEECH_MS);
                 } catch (error) {
                     if (conversationActive) {
                         voiceStatus.textContent = "Microphone recording failed. Check your microphone and restart.";
@@ -385,6 +646,7 @@
                 if (!recording || recording.size < 1000) continue;
 
                 voiceStatus.textContent = "Transcribing…";
+                faceState("thinking");
                 let message;
                 try {
                     message = await transcribeUtterance(recording);
@@ -395,11 +657,29 @@
                     return;
                 }
                 if (!conversationActive) return;
-                if (!message) continue;
+                if (!message) {
+                    listenHint = "I didn't catch that. Please say it again.";
+                    continue;
+                }
 
+                if (expectingPhone) {
+                    // A phone number has ten digits. If only part of it was heard,
+                    // ask again instead of sending a partial number.
+                    const digits = (message.match(/\d/g) || []).length;
+                    if (digits > 0 && digits < 10 && phoneTries < 2) {
+                        phoneTries++;
+                        listenHint = `I only heard ${digits} digit${digits === 1 ? "" : "s"}. Please say the whole phone number, including the area code.`;
+                        continue;
+                    }
+                }
+                phoneTries = 0;
+                faceState("thinking");
                 const response = await sendMessage(message);
                 if (!conversationActive || !response) continue;
+                expectingNumber = /phone|number|digit|date of birth|callback|zip/i.test(response);
+                expectingPhone = /phone number|callback number|best number/i.test(response);
                 voiceStatus.textContent = "Steve is speaking…";
+                faceState("speaking");
                 const spoke = await speakReply(response, voiceGeneration);
                 if (!spoke && conversationActive) {
                     voiceStatus.textContent =
@@ -428,7 +708,11 @@
                 : Promise.resolve();
             try {
                 micStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {echoCancellation: true, noiseSuppression: true}
+                    audio: {
+                        echoCancellation: MIC_ECHO_CANCEL,
+                        noiseSuppression: MIC_NOISE_SUPPRESS,
+                        autoGainControl: MIC_AUTO_GAIN
+                    }
                 });
             } catch (error) {
                 voiceStatus.textContent =
@@ -462,10 +746,15 @@
                     audioContext.resume().catch(() => {});
                 }
             }
-            const microphone = audioContext.createMediaStreamSource(micStream);
-            analyser = audioContext.createAnalyser();
-            analyser.fftSize = 2048;
-            microphone.connect(analyser);
+            try {
+                await startMicTap();
+            } catch (error) {
+                voiceStatus.textContent = "This browser cannot capture microphone audio for live voice.";
+                micStream.getTracks().forEach((track) => track.stop());
+                micStream = null;
+                return;
+            }
+            startKeepAlive();
             conversationActive = true;
             voiceGeneration++;
             voiceButton.textContent = "Stop voice conversation";
@@ -473,6 +762,7 @@
 
             if (!greetingSpoken) {
                 voiceStatus.textContent = "Steve is speaking…";
+                faceState("speaking");
                 greetingSpoken = await speakReply(greeting, voiceGeneration);
                 if (!greetingSpoken) {
                     stopConversation();
