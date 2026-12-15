@@ -1558,6 +1558,57 @@ def _trim_reason_prefix(text):
     return t
 
 
+def _normalize_spoken_meridiem(text):
+    """Speech-to-text writes times as "11 a.m." / "4 P.M." while every time
+    parser in this file expects "11am" / "4 PM". Without this, a spoken
+    "Tuesday at 11 a.m." was not recognized as picking a time slot, so the
+    reply fell through to the generic "What is the reason for the
+    appointment?" guard. Typed "11 a.m." had the same problem."""
+    if not text:
+        return text
+    # Only right after a number, so initials like "A. M. Smith" are untouched.
+    return re.sub(
+        r"(\d)\s?([ap])\.\s?m\b\.?",
+        lambda match: match.group(1) + " " + match.group(2).lower() + "m",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def _refill_appointment_reason():
+    """When the appointment exists only because a refill needs a visit first
+    (the patient asked for a refill and Steve answered that an appointment
+    is required), the REASON for the appointment is already known: the
+    refill. Returns a concise reason string in that case, else None.
+    A reason the patient gave in answer to Steve's own reason question
+    always takes precedence, so this only applies while no such question
+    has been asked."""
+    refill_text = None
+    for turn in conversation_history:
+        if turn.get("role") == "user" and re.search(
+                r"\bre-?fills?\b", turn.get("content", ""), re.IGNORECASE):
+            refill_text = turn.get("content", "")
+            break
+    if refill_text is None:
+        return None
+    steve_said_appointment_needed = any(
+        turn.get("role") == "assistant"
+        and "appointment" in turn.get("content", "").lower()
+        and "refill" in turn.get("content", "").lower()
+        for turn in conversation_history
+    )
+    if not steve_said_appointment_needed:
+        return None
+    if any(
+        turn.get("role") == "assistant"
+        and "what is the reason" in turn.get("content", "").lower()
+        for turn in conversation_history
+    ):
+        return None
+    cleaned = _trim_reason_prefix(refill_text)
+    return _condense_appointment_reason(cleaned) if cleaned else "Medication refill"
+
+
 def _is_appointment_transaction_turn(text):
     """True for user turns that are NOT a reason-for-visit statement:
     appointment inquiry ("when is my next appointment"), reschedule,
@@ -1631,6 +1682,10 @@ def _derive_generic_appointment_reason():
                 if cleaned:
                     return _condense_appointment_reason(cleaned)
             break
+    # Refill-driven appointment: the refill request IS the reason.
+    refill_reason = _refill_appointment_reason()
+    if refill_reason:
+        return refill_reason
     # Pass 2: the earliest message that stated the visit intent,
     # skipping inquiry / reschedule / cancel / booking-selection turns.
     for turn in conversation_history:
@@ -9242,7 +9297,7 @@ def chat():
     global parking_lot_wheelchair_close_pending
     global mychart_access_close_pending
 
-    user_message = request.json.get("message")
+    user_message = _normalize_spoken_meridiem(request.json.get("message"))
     message_lower = user_message.lower()
 
     # GF-66: remember the callback number once the caller gives it, so the
@@ -15030,6 +15085,7 @@ def chat():
             and not virtual_visit_accepted_now
             and not is_same_day
             and not _is_appointment_transaction_turn(user_message)
+            and not _refill_appointment_reason()
             and (
                 (
                     virtual_appointment_scheduling_active
@@ -15067,11 +15123,14 @@ def chat():
             and not is_same_day
             and not virtual_florida_booking_pending
             and virtual_florida_eligibility != "confirmed"
-            and any(
-                turn.get("role") == "assistant"
-                and ("what is the reason" in turn.get("content", "").lower()
-                     or "seen for" in turn.get("content", "").lower())
-                for turn in conversation_history
+            and (
+                any(
+                    turn.get("role") == "assistant"
+                    and ("what is the reason" in turn.get("content", "").lower()
+                         or "seen for" in turn.get("content", "").lower())
+                    for turn in conversation_history
+                )
+                or _refill_appointment_reason()
             )
     ):
         _tele_state = "Florida"
