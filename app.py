@@ -9517,8 +9517,10 @@ def chat():
                 not Sprint13.phf_discharge_date
                 and re.search(r"\b(?:discharg\w*|released)\b", message_lower)
         ):
-            stated_discharge_date = Sprint13.detect_discharge_date_in_message(
-                user_message
+            # Only take the date that belongs to the word "discharged" /
+            # "released" - never a date attached to "admitted".
+            stated_discharge_date = Sprint13.date_after_keyword(
+                user_message, Sprint13.DISCHARGE_WORDS
             )
             if stated_discharge_date:
                 Sprint13.phf_discharge_date = stated_discharge_date
