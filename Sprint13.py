@@ -21,6 +21,9 @@ phf_patient_dob = None
 phf_patient_pcp = None
 phf_hospital_name = None
 phf_admission_date = None
+_phf_last_asked = None
+_phf_last_message = None
+_phf_last_response = None
 phf_discharge_date = None
 phf_reason_for_admission = None
 phf_follow_up_deadline = None
@@ -158,6 +161,10 @@ def reset_state():
     phf_patient_last_name = None
     phf_patient_dob = None
     phf_patient_pcp = None
+    global _phf_last_asked, _phf_last_message, _phf_last_response
+    _phf_last_asked = None
+    _phf_last_message = None
+    _phf_last_response = None
     phf_hospital_name = None
     phf_admission_date = None
     phf_discharge_date = None
@@ -281,20 +288,63 @@ def detect_discharge_date_in_message(message):
     if relative:
         return relative
 
+    _mon = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
     patterns = [
         r'\b(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4})\b',
-        r'\b(january|february|march|april|may|june|july|august|'
-        r'september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?'
-        r'(?:,\s*|\s+)\d{4}\b',
-        r'\b(january|february|march|april|may|june|july|august|'
-        r'september|october|november|december)\s+\d{1,2}'
-        r'(?:st|nd|rd|th)?\b',
+        r'\b' + _mon + r'\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*|\s+)\d{4}\b',
+        r'\b' + _mon + r'\s+\d{1,2}(?:st|nd|rd|th)?\b',
     ]
     for pattern in patterns:
         match = re.search(pattern, message, re.IGNORECASE)
         if match:
             return match.group(0)
     return None
+
+
+_DATE_PATTERNS = [
+    r'\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b',
+    r'\b(?:january|february|march|april|may|june|july|august|'
+    r'september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?'
+    r'(?:,\s*|\s+)\d{4}\b',
+    r'\b(?:january|february|march|april|may|june|july|august|'
+    r'september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?\b',
+]
+
+ADMISSION_WORDS = r"\b(?:admit\w*|admission)\b"
+DISCHARGE_WORDS = r"\b(?:discharg\w*|released|got\s+out(?:\s+of)?)\b"
+
+_GENERIC_HOSPITAL_RE = re.compile(
+    r"^(?:(?:a|an|the|some|that|this|my|one|local|nearby|same)\s+)*"
+    r"(?:hospital|medical\s+center|health\s+center|clinic)$",
+    re.IGNORECASE,
+)
+
+
+def is_generic_hospital_phrase(text):
+    """True for 'a hospital', 'the hospital', 'hospital', 'a local clinic'
+    and similar phrases that do not actually name a facility."""
+    cleaned = re.sub(r"[\s.,!?]+$", "", (text or "").strip())
+    return not cleaned or bool(_GENERIC_HOSPITAL_RE.match(cleaned))
+
+
+def date_after_keyword(message, keyword_regex):
+    """Return the date phrase that belongs to a keyword such as
+    'admitted' or 'discharged' (the date appearing right after it, within
+    the same clause), or None. Lets a single message like 'admitted
+    December 5th and discharged December 9th' be split correctly."""
+    for kw in re.finditer(keyword_regex, message, re.IGNORECASE):
+        tail = message[kw.end():kw.end() + 60]
+        tail = re.split(r"[.;]|\band\b", tail, maxsplit=1,
+                        flags=re.IGNORECASE)[0]
+        found = detect_discharge_date_in_message(tail)
+        if found:
+            return found
+    return None
+
+
+def _same_calendar_date(a, b):
+    da, db = parse_discharge_date(a or ""), parse_discharge_date(b or "")
+    return bool(da and db and da.date() == db.date())
 
 
 def _offered_slot_day_matches(message, message_lower, date_key):
@@ -327,9 +377,22 @@ def _offered_slot_day_matches(message, message_lower, date_key):
     return False
 
 
+_MONTH_ABBREV = {
+    "jan": "January", "feb": "February", "mar": "March", "apr": "April",
+    "jun": "June", "jul": "July", "aug": "August", "sep": "September",
+    "sept": "September", "oct": "October", "nov": "November",
+    "dec": "December",
+}
+
+
 def parse_discharge_date(date_str):
     date_str = re.sub(
         r"(?<=\d)(?:st|nd|rd|th)\b", "", date_str.strip(),
+        flags=re.IGNORECASE,
+    )
+    date_str = re.sub(
+        r"^(jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?(?=\s)",
+        lambda m: _MONTH_ABBREV[m.group(1).lower()], date_str,
         flags=re.IGNORECASE,
     )
     formats = [
@@ -833,29 +896,61 @@ def handle_post_hospital_flow(message, message_lower):
 
     # Stage: Collect discharge info
     if phf_stage == "discharge_info":
-        admission_date_just_set = False
-        states_discharge = bool(re.search(
-            r"\b(?:discharg\w*|released|got\s+out(?:\s+of)?)\b",
-            message_lower,
-        ))
-        if not phf_admission_date and not states_discharge:
-            date_str = detect_discharge_date_in_message(message)
-            if date_str:
-                phf_admission_date = date_str
-                admission_date_just_set = True
-        # Bug fix: only attempt to parse the discharge date from THIS
-        # message if it wasn't the message that just supplied the
-        # admission date. Previously both blocks ran the same date
-        # detector against the identical message text in the same turn,
-        # so a single relative-date answer (e.g. "This past Sunday")
-        # given in response to "what date were you admitted?" would also
-        # silently populate phf_discharge_date, skipping the
-        # "What was your discharge date?" question entirely.
-        if not phf_discharge_date and not admission_date_just_set:
-            date_str = detect_discharge_date_in_message(message)
-            if date_str:
-                phf_discharge_date = date_str
-                phf_follow_up_deadline = calculate_follow_up_deadline(date_str)
+        # Idempotency guard: if the exact same message is submitted twice
+        # in a row (double submit / voice retry) while we are still in this
+        # stage, do not let the repeat fill in the NEXT field. A date that
+        # answered "What date were you admitted?" must never also answer
+        # "What was your discharge date?".
+        global _phf_last_message, _phf_last_response
+        _norm_msg = re.sub(r"\s+", " ", message.strip().lower())
+        if _phf_last_message == _norm_msg and _phf_last_response:
+            return _phf_last_response
+
+        says_admit = bool(re.search(ADMISSION_WORDS, message_lower))
+        says_discharge = bool(re.search(DISCHARGE_WORDS, message_lower))
+        any_date = detect_discharge_date_in_message(message)
+
+        # 1) Dates tied to an explicit keyword in this message.
+        if says_admit and not phf_admission_date:
+            d = date_after_keyword(message, ADMISSION_WORDS)
+            if d:
+                phf_admission_date = d
+        if says_discharge and not phf_discharge_date:
+            d = date_after_keyword(message, DISCHARGE_WORDS)
+            if d:
+                phf_discharge_date = d
+        # 2) A bare date (or "yesterday"/"last Sunday") answers whichever
+        #    question Steve asked last: admission first, then discharge.
+        #    A message that only talks about admission can never supply
+        #    the discharge date, and vice versa.
+        if any_date:
+            used = {phf_admission_date, phf_discharge_date}
+            if any_date not in used or not (phf_admission_date or phf_discharge_date):
+                if not phf_admission_date and not (says_discharge and not says_admit):
+                    phf_admission_date = any_date
+                elif (
+                        phf_admission_date and not phf_discharge_date
+                        and not says_admit
+                        and not _same_calendar_date(any_date, phf_admission_date)
+                        and _phf_last_asked == "discharge"
+                ):
+                    phf_discharge_date = any_date
+                elif (
+                        not phf_discharge_date and says_discharge
+                        and not says_admit
+                ):
+                    phf_discharge_date = any_date
+        # 3) Sanity: discharge cannot be before admission.
+        if phf_admission_date and phf_discharge_date:
+            _adm = parse_discharge_date(phf_admission_date)
+            _dis = parse_discharge_date(phf_discharge_date)
+            if _adm and _dis and _dis < _adm:
+                phf_discharge_date = None
+                phf_follow_up_deadline = None
+        if phf_discharge_date:
+            phf_follow_up_deadline = calculate_follow_up_deadline(
+                phf_discharge_date
+            )
 
         if not phf_hospital_name:
             hospital_match = re.search(
@@ -864,11 +959,14 @@ def handle_post_hospital_flow(message, message_lower):
             )
             if hospital_match:
                 hospital_candidate = hospital_match.group(1).strip()
-                if hospital_candidate.lower() not in {
-                        "hospital", "the hospital", "medical center",
-                        "the medical center", "health center",
-                        "the health center", "clinic", "the clinic",
-                }:
+                if (
+                        hospital_candidate.lower() not in {
+                            "hospital", "the hospital", "medical center",
+                            "the medical center", "health center",
+                            "the health center", "clinic", "the clinic",
+                        }
+                        and not is_generic_hospital_phrase(hospital_candidate)
+                ):
                     phf_hospital_name = hospital_candidate
             else:
                 # Fallback for bare hospital name without prefix
@@ -889,6 +987,7 @@ def handle_post_hospital_flow(message, message_lower):
                             "post" not in extracted_lower
                             and "hospitalized" not in extracted_lower
                             and not generic_hospital_reference
+                            and not is_generic_hospital_phrase(extracted)
                     ):
                         phf_hospital_name = extracted
                 elif (
@@ -907,7 +1006,10 @@ def handle_post_hospital_flow(message, message_lower):
                     # an unrelated longer sentence doesn't get misread as
                     # a hospital name.
                     stripped_msg = message.strip().rstrip(".")
-                    if stripped_msg and len(stripped_msg.split()) <= 6:
+                    if (
+                            stripped_msg and len(stripped_msg.split()) <= 6
+                            and not is_generic_hospital_phrase(stripped_msg)
+                    ):
                         phf_hospital_name = stripped_msg
 
         if not phf_reason_for_admission:
@@ -918,18 +1020,27 @@ def handle_post_hospital_flow(message, message_lower):
             if reason_match and len(reason_match.group(1)) > 3:
                 phf_reason_for_admission = reason_match.group(1).strip()
 
+        def _ask(kind, text):
+            global _phf_last_asked, _phf_last_message, _phf_last_response
+            _phf_last_asked = kind
+            _phf_last_message = _norm_msg
+            _phf_last_response = text
+            return text
+
         if not phf_admission_date:
             if phf_caller_type == "hospital_team" and patient_full:
-                return f"Thank you. What date was {patient_full} admitted?"
-            return "Thank you. What date were you admitted?"
+                return _ask("admission", f"Thank you. What date was {patient_full} admitted?")
+            return _ask("admission", "Thank you. What date were you admitted?")
         if not phf_discharge_date:
             if phf_caller_type == "hospital_team" and patient_full:
-                return f"What date was {patient_full} discharged?"
-            return "What was your discharge date?"
+                return _ask("discharge", f"What date was {patient_full} discharged?")
+            return _ask("discharge", "What was your discharge date?")
         if not phf_hospital_name:
             if phf_caller_type == "hospital_team" and patient_full:
-                return f"What hospital was {patient_full} discharged from?"
-            return "Which hospital were you discharged from?"
+                return _ask("hospital", f"What hospital was {patient_full} discharged from?")
+            return _ask("hospital", "Which hospital were you discharged from?")
+        _phf_last_message = None
+        _phf_last_response = None
 
         phf_stage = "check_pcp_availability"
         phf_pcp_availability = generate_pcp_availability_within_7_days()
