@@ -13268,12 +13268,22 @@ def chat():
                     virtual_visit_recently_offered = True
                 break
 
+    # "In office, please" / "in-office" / "office visit" / "I'll come in"
+    # are all in-person choices. Steve's own prompt says "virtual or
+    # in-office", so the patient naturally echoes that wording back.
     in_person_visit_selected = bool(re.search(
         r"^\s*(?:(?:yes|okay|ok|sure)[, ]+)?"
-        r"(?:in[- ]person|in the office)\b|"
-        r"\b(?:prefer|choose|select|want)\s+(?:an?\s+)?in[- ]person\b",
+        r"(?:(?:an?\s+)?in[- ]person|(?:in|at)\s+(?:the\s+|your\s+)?office|"
+        r"(?:the\s+)?office\s+visit|(?:an?\s+)?in[- ]office)\b|"
+        r"\b(?:prefer|choose|select|want|take|do|pick|go\s+with)\s+"
+        r"(?:an?\s+|the\s+)?(?:in[- ]person|in[- ]office|office(?:\s+visit)?)\b|"
+        r"\b(?:come|coming)\s+in\b",
         message_lower,
-    ))
+    )) and not re.search(
+        r"\b(?:not|no|don'?t\s+want|rather\s+than|instead\s+of)\s+"
+        r"(?:an?\s+|the\s+)?(?:in[- ]person|in[- ]office|office|come\s+in)\b",
+        message_lower,
+    )
     visit_type_choice_was_offered = False
     if in_person_visit_selected:
         for turn in reversed(conversation_history):
@@ -13281,7 +13291,10 @@ def chat():
                 previous = turn.get("content", "").lower()
                 visit_type_choice_was_offered = (
                     ("virtual" in previous or "video" in previous)
-                    and ("in-person" in previous or "in person" in previous)
+                    and (
+                        "in-person" in previous or "in person" in previous
+                        or "in-office" in previous or "in office" in previous
+                    )
                     and "?" in previous
                 )
                 break
