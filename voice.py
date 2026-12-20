@@ -367,12 +367,29 @@ _FILLER_ONLY = re.compile(
     r"^(?:ah+|uh+|um+|er+|hmm+|mm+|huh|eh|sir|ma'?am|madam)[\s.!?,]*$", re.I)
 
 
+# Whisper invents these when it hears silence or room noise (they come from
+# its training data of subtitled videos). Steve must treat them as "nothing
+# heard", never as something the patient said.
+_HALLUCINATED = re.compile(
+    r"(?:subtitles?|captions?|transcri\w*|translated?)\s+(?:by|from)\b[^.!?]*"
+    r"|[^.!?]*\bamara\s?org\b[^.!?]*"
+    r"|thank(?:s| you)\s+for\s+(?:watching|listening)\b[^.!?]*"
+    r"|please\s+(?:like\s+and\s+)?subscribe\b[^.!?]*"
+    r"|see\s+you\s+(?:in\s+the\s+)?next\s+(?:video|time)\b[^.!?]*",
+    re.I)
+
+
 def tidy_transcript(text):
     """Fix small Whisper habits before Steve sees the text:
     - a stuttered first letter ("D. Dr. Mitchell")
     - Doctor garbled before a known doctor's name ("Dd. Mitchell" -> "Dr. Mitchell")
     - a lone filler sound ("Ah.") or a lone "Sir." (the real answer was clipped)
       is treated as nothing heard, so Steve asks again instead of guessing"""
+    text = re.sub(r"amara\.org", "amara org", text, flags=re.I)  # keep its dot from ending the match
+    text = _HALLUCINATED.sub(" ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if not re.search(r"\w", text):
+        return ""
     text = re.sub(r"\b([A-Za-z])\1?\.?\s+(?=\1[A-Za-z]*\.?\s)", "", text, flags=re.I)
     doctors = "|".join(re.escape(name) for name in PROVIDER_NAMES)
     text = re.sub(
