@@ -1567,12 +1567,23 @@ def _normalize_spoken_meridiem(text):
     if not text:
         return text
     # Only right after a number, so initials like "A. M. Smith" are untouched.
-    return re.sub(
+    text = re.sub(
         r"(\d)\s?([ap])\.\s?m\b\.?",
         lambda match: match.group(1) + " " + match.group(2).lower() + "m",
         text,
         flags=re.IGNORECASE,
     )
+    # Whisper often writes a spoken "two thirty" as "2 30" (no colon):
+    # "I will take Thursday at 2 30 pm". Every time parser expects "2:30 pm",
+    # so put the colon back. Needs a valid hour (1-12), valid minutes
+    # (00-59) and an am/pm right after, so dates and phone numbers are safe.
+    text = re.sub(
+        r"\b(1[0-2]|0?[1-9])[ .]([0-5]\d)\s?([ap]m)\b",
+        lambda match: f"{match.group(1)}:{match.group(2)} {match.group(3).lower()}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
 
 
 def _refill_appointment_reason():
