@@ -502,7 +502,7 @@ def time_matches(user_input_text, available_time_slot):
 
         import re
         time_patterns = [
-            r'(\d{1,2}):(\d{2})\s*(am|pm)',
+            r'(\d{1,2})[:.\s](\d{2})\s*(am|pm)',
             r'(\d{1,2})(\d{2})\s*(am|pm)',
             r'(\d{1,2})\s*(am|pm)',
         ]
